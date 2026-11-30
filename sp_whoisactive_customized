@@ -1,0 +1,135 @@
+SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED;
+SET ARITHABORT ON;
+SET LOCK_TIMEOUT 5000;
+use master;
+SELECT 
+CASE WHEN R.blocking_session_id>0 THEN 'B' WHEN RB.blocking_session_id>0 THEN '*' ELSE '' END
++ CASE TAT.transaction_type /*WHEN 1 THEN 'RW' WHEN 2 THEN 'RO' WHEN 3 THEN 'S'*/ WHEN 4 THEN 'D' ELSE '' END
+--+ CASE WHEN TST.open_transaction_count>1 THEN CONVERT(VARCHAR(5),TST.open_transaction_count) ELSE '' END
++ CASE WHEN TST.transaction_id IS NOT NULL THEN +'T' ELSE '' END
++ CASE WHEN DATEDIFF (MINUTE,TAT.transaction_begin_time,ISNULL(R.start_time,S.last_request_start_time))>5 THEN '!' ELSE '' END
++ CASE WHEN MG.queue_id IS NOT NULL THEN 'M' ELSE '' END
++ CASE WHEN R.percent_complete>0 THEN CONVERT(VARCHAR(10),R.percent_complete)+'%' ELSE '' END 
+AS Attn
+,S.session_id AS SessionID
+,ISNULL(R.request_id,-1) AS RequestID
+,ISNULL(R.blocking_session_id,0) AS BlockID
+,ISNULL (R.command,'* '+S.status) AS Command
+,ISNULL(CONVERT(VARCHAR(10),NULLIF(FLOOR(DATEDIFF(HOUR,S.login_time,CURRENT_TIMESTAMP)/24.0),0))+'d:','') + CONVERT(VARCHAR(50),DATEADD(SECOND,DATEDIFF(SECOND,S.login_time,CURRENT_TIMESTAMP),0),108) AS SessionTime
+,ISNULL(CONVERT(VARCHAR(10),NULLIF(FLOOR(DATEDIFF(HOUR,ISNULL(R.start_time,S.last_request_start_time),CURRENT_TIMESTAMP)/24.0),0))+'d:','') + CONVERT(VARCHAR(50),DATEADD(SECOND,DATEDIFF(SECOND,ISNULL(R.start_time,S.last_request_start_time),CURRENT_TIMESTAMP),0),108) AS RunTime
+,CASE WHEN R.wait_time<0 THEN '-' ELSE '' END + ISNULL(CONVERT(VARCHAR(10),NULLIF(DATEDIFF(D,0,DATEADD(MS,ABS(R.wait_time),0)),0))+'d:','') + CONVERT(VARCHAR(50),DATEADD(MS,ABS(R.wait_time),0),108) AS WaitTime
+,CASE WHEN DATEDIFF (MINUTE,TAT.transaction_begin_time,ISNULL(R.start_time,S.last_request_start_time))>5 THEN '* ' ELSE '' END
++ISNULL(CONVERT(VARCHAR(10),NULLIF(FLOOR(DATEDIFF(HOUR,TAT.transaction_begin_time,CURRENT_TIMESTAMP)/24.0),0))+'d:','') + CONVERT(VARCHAR(50),DATEADD(SECOND,DATEDIFF(SECOND,TAT.transaction_begin_time,CURRENT_TIMESTAMP),0),108) AS TranTime
+,CONVERT(DEC(6,4),1.0*R.cpu_time/NULLIF(R.total_elapsed_time,0)) AS CPU
+,S.host_name AS HostName
+,CASE WHEN S.login_name='' THEN '*'+S.original_login_name WHEN S.login_name=S.original_login_name THEN S.login_name ELSE S.login_name+'*' END AS LoginName
+--,S.original_login_name AS OriginalLoginName
+--,ISNULL(NULLIF(S.login_name,''),S.original_login_name) AS LoginName2
+,DB_NAME (COALESCE (R.database_id,CO.DatabaseID,ST.dbid/*,S.database_id*/)) AS DatabaseName
+,COALESCE(OBJECT_NAME (ST.objectid,ST.dbid),OBJECT_NAME (CO.ObjectID,CO.DatabaseID),CONVERT(VARCHAR(50),ST.objectid)) AS ObjectName
+,R.last_wait_type AS LastWaitType
+--,R.logical_reads AS LogicalReads
+,(ISNULL(TSU.user_objects_alloc_page_count-TSU.user_objects_dealloc_page_count+TSU.internal_objects_alloc_page_count-TSU.internal_objects_dealloc_page_count,0)+SSU.user_objects_alloc_page_count-SSU.user_objects_dealloc_page_count+SSU.internal_objects_alloc_page_count-SSU.internal_objects_dealloc_page_count)/128 AS DataTempDB_MB
+,TL.LogTempDB_MB
+,TL.LogUserDB_MB
+,1000*R.logical_reads/NULLIF(R.total_elapsed_time,0) AS LogicalIOPS
+,1000*R.reads/NULLIF(R.total_elapsed_time,0) AS ReadIOPS
+,1000*R.writes/NULLIF(R.total_elapsed_time,0) AS WriteIOPS
+,ISNULL(MG.requested_memory_kb/1024,0) AS ReqKB --Total requested amount of memory in kilobytes
+,MG.granted_memory_kb/1024 AS GrantMB
+,MG.ideal_memory_kb/1024 AS IdealMB
+,R.row_count AS [Rows]
+,CONVERT(BIGINT,MG.query_cost) AS QueryCost
+,MG.dop AS DOP
+,R.wait_resource AS WaitResource
+,SUBSTRING(ST.text,R.statement_start_offset / 2+1 ,
+       ( (CASE WHEN R.statement_end_offset = -1
+  THEN DATALENGTH(ST.text)-2
+          ELSE R.statement_end_offset END) - R.statement_start_offset) / 2+1) AS CurrentSQL
+,ST.text AS FullSQL
+,C.auth_scheme AS AuthScheme
+,S.program_name AS ProgramName
+,CASE S.transaction_isolation_level
+WHEN 0 THEN 'Unspecified'
+WHEN 1 THEN 'ReadUncomitted'
+WHEN 2 THEN 'ReadCommitted'
+WHEN 3 THEN 'Repeatable'
+WHEN 4 THEN 'Serializable'
+WHEN 5 THEN 'Snapshot'
+ELSE 'Unknown'
+END
+AS IsolationLevelá
+,S.deadlock_priority AS DLPriority
+,R.percent_complete AS PercentCompleted
+,CONVERT(VARCHAR(8),DATEADD(MS,S.lock_timeout,0),108) AS LockTimeout
+,ST.number AS Batch
+,S.host_process_id
+,C.client_net_address AS IP
+,'DBCC INPUTBUFFER (' + CONVERT(VARCHAR(512),S.session_id)+');' AS IBP
+,'IF EXISTS (SELECT 1 FROM sys.dm_exec_connections WHERE connection_id=''' + CONVERT(VARCHAR(512),C.connection_id)+''') KILL '+CONVERT(VARCHAR(10),S.session_id)+';' AS KillCommand
+,'SELECT * FROM sys.dm_exec_query_plan ('+CONVERT(VARCHAR(255),R.plan_handle,1)+') EQ' AS ExecPlan
+,S.status AS SessionStatus
+,CASE TAT.transaction_state WHEN 0 THEN 'Initializing' WHEN 1 THEN 'Initialized' WHEN 2 THEN 'Active' WHEN 3 THEN 'Ended RO' WHEN 4 THEN 'Committing DT' WHEN 5 THEN 'Waiting Resolution' WHEN 6 THEN 'Committed' WHEN 7 THEN 'Rolling Back' WHEN 8 THEN 'Rolled Back' END AS TranState
+FROM
+sys.dm_exec_sessions S WITH (NOLOCK)
+LEFT JOIN sys.dm_exec_requests R WITH (NOLOCK) ON S.session_id=R.session_id AND R.status NOT IN ('sleeping')
+LEFT JOIN sys.dm_exec_connections C WITH (NOLOCK) ON S.session_id=C.session_id AND C.parent_connection_id IS NULL
+OUTER APPLY sys.dm_exec_sql_text (ISNULL(R.sql_handle,C.most_recent_sql_handle)) ST
+LEFT JOIN sys.dm_exec_query_memory_grants MG WITH (NOLOCK)
+ON R.session_id=MG.session_id AND R.request_id=MG.request_id
+LEFT JOIN (SELECT DISTINCT R2.blocking_session_id FROM sys.dm_exec_requests R2 WITH (NOLOCK) WHERE R2.blocking_session_id>0) RB ON S.session_id=RB.blocking_session_id
+LEFT JOIN sys.dm_tran_session_transactions TST WITH (NOLOCK) ON S.session_id=TST.session_id
+LEFT JOIN sys.dm_tran_active_transactions TAT WITH (NOLOCK) ON TST.transaction_id=TAT.transaction_id
+LEFT JOIN (SELECT
+TDT.transaction_id
+,SUM (CASE WHEN TDT.database_id=2 THEN database_transaction_log_bytes_used ELSE NULL END)/1024/1024 AS LogTempDB_MB
+,SUM (CASE WHEN TDT.database_id<>2 THEN database_transaction_log_bytes_used ELSE NULL END)/1024/1024 AS LogUserDB_MB
+FROM
+sys.dm_tran_database_transactions TDT WITH (NOLOCK)
+GROUP BY TDT.transaction_id) TL
+ON TST.transaction_id=Tl.transaction_id
+LEFT JOIN (SELECT
+TSU2.session_id
+,TSU2.request_id
+,SUM(TSU2.user_objects_alloc_page_count) AS user_objects_alloc_page_count
+,SUM(TSU2.user_objects_dealloc_page_count) AS user_objects_dealloc_page_count
+,SUM(TSU2.internal_objects_alloc_page_count) AS internal_objects_alloc_page_count
+,SUM(TSU2.internal_objects_dealloc_page_count) AS internal_objects_dealloc_page_count
+FROM
+sys.dm_db_task_space_usage TSU2
+GROUP BY
+TSU2.session_id
+,TSU2.request_id) AS TSU
+ON S.session_id=TSU.session_id AND ISNULL(R.request_id,0)=TSU.request_id
+LEFT JOIN sys.dm_db_session_space_usage SSU WITH (NOLOCK) ON S.session_id=SSU.session_id
+OUTER APPLY
+(SELECT
+Tbl.Col.value('r[2]','INT') AS DatabaseID
+,Tbl.Col.value('r[3]','INT') AS ObjectID
+FROM
+(SELECT CONVERT(XML,'<r>'+REPLACE(R.wait_resource,':','</r>+<r>')+'</r>') AS X)X1
+CROSS APPLY
+X.nodes('/') Tbl(Col)
+WHERE
+Tbl.Col.value('r[4]','VARCHAR(128)')='0 [COMPILE]'
+)        
+CO --Compile Lock Object
+WHERE
+(S.is_user_process=1 OR R.percent_complete>0)
+AND S.session_id<>@@SPID
+--AND COALESCE(OBJECT_NAME (ST.objectid,ST.dbid),OBJECT_NAME (CO.ObjectID,CO.DatabaseID),CONVERT(VARCHAR(50),ST.objectid)) LIKE '%MAP%RR%'
+--AND (S.open_transaction_count>0 OR R.status='running')
+AND (R.session_id IS NOT NULL OR RB.blocking_session_id>0 OR TST.session_id IS NOT NULL)
+--AND S.login_name in ('SQ_Vladimir')
+--AND S.transaction_isolation_level=1
+--AND S.host_name='SCEPEWS02'
+--AND DATEDIFF(SECOND,ISNULL(R.start_time,S.last_request_start_time),CURRENT_TIMESTAMP)>5
+ORDER BY
+CASE WHEN R.blocking_session_id>0 THEN 1 ELSE 0 END DESC
+,CASE WHEN RB.blocking_session_id>0 THEN 1 ELSE 0 END DESC
+--,CPU DESC
+--,MAX(R.total_elapsed_time) OVER(PARTITION BY R.session_id) DESC
+,MIN(S.last_request_start_time) OVER (PARTITION BY S.session_id)
+,wait_time_ms DESC
+ --,BlockID DESC
+,SessionID
